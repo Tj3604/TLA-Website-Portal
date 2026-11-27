@@ -11,9 +11,26 @@
 --   storage    a PRIVATE bucket "documents"; files open only through
 --              short-lived links, and only for the right family or an admin
 --
--- New accounts start as "not approved" and can see nothing until an admin
--- approves them inside the portal.
+--   staff_emails  the list of staff (admin) emails. Anyone who signs up
+--              with one of these emails becomes staff right away.
+--
+-- Parents start as "not approved" and can see nothing until staff approve
+-- them inside the portal.
 -- =====================================================================
+
+-- #####################################################################
+-- ##                                                                 ##
+-- ##   BEFORE YOU CLICK "RUN": put YOUR email address on the line    ##
+-- ##   just below, between the quotes. Use the same email you will   ##
+-- ##   sign up to the portal with. That account becomes staff        ##
+-- ##   (admin) automatically. Nothing else in this file needs        ##
+-- ##   editing.                                                      ##
+-- ##                                                                 ##
+-- #####################################################################
+
+select set_config('tla.owner_email', 'YOUR-EMAIL-HERE@example.com', false);  -- <<< CHANGE THIS EMAIL
+
+-- #####################################################################
 
 create extension if not exists pgcrypto;
 
@@ -25,6 +42,16 @@ create table if not exists public.profiles (
   full_name   text,
   role        text not null default 'parent' check (role in ('parent', 'admin')),
   approved    boolean not null default false,
+  created_at  timestamptz not null default now()
+);
+
+-- Staff list. Add or remove staff in the portal's Staff tab.
+create table if not exists public.staff_emails (
+  email       text primary key
+              check (email = lower(email)
+                     and char_length(email) <= 254
+                     and email ~ '^[^@[:space:]]+@[^@[:space:]]+\.[^@[:space:]]+$'),
+  added_by    uuid default auth.uid(),
   created_at  timestamptz not null default now()
 );
 
@@ -176,17 +203,35 @@ begin
 end;
 $$;
 
+-- Setup check for the portal's "is everything set up?" screen. Safe for
+-- anyone to call: it only says whether a staff account exists yet.
+create or replace function public.setup_status()
+returns json language sql stable security definer set search_path = public as $$
+  select json_build_object(
+    'has_admin', exists (select 1 from public.profiles where role = 'admin' and approved),
+    'schema_version', 3
+  );
+$$;
+revoke all on function public.setup_status() from public;
+grant execute on function public.setup_status() to anon, authenticated;
+
 -- ---------- Automatic rules (triggers) --------------------------------
 
--- Create a profile row whenever someone signs up. Always starts unapproved.
+-- Create a profile row whenever someone signs up. Emails on the staff list
+-- become approved staff right away; everyone else is an unapproved parent.
 create or replace function public.handle_new_user()
 returns trigger language plpgsql security definer set search_path = public as $$
+declare
+  is_staff boolean;
 begin
-  insert into public.profiles (id, email, full_name)
+  is_staff := exists (select 1 from public.staff_emails where email = lower(new.email));
+  insert into public.profiles (id, email, full_name, role, approved)
   values (
     new.id,
     lower(new.email),
-    left(coalesce(new.raw_user_meta_data ->> 'full_name', ''), 120)
+    left(coalesce(new.raw_user_meta_data ->> 'full_name', ''), 120),
+    case when is_staff then 'admin' else 'parent' end,
+    is_staff
   );
   return new;
 end;
@@ -196,6 +241,77 @@ drop trigger if exists on_auth_user_created on auth.users;
 create trigger on_auth_user_created
   after insert on auth.users
   for each row execute function public.handle_new_user();
+
+-- Profiles: id, email and sign-up date never change. Staff access can't be
+-- taken away from yourself, and the portal always keeps at least one staff
+-- member (so nobody can lock the center out).
+create or replace function public.profiles_guard()
+returns trigger language plpgsql security definer set search_path = public as $$
+begin
+  new.id := old.id;
+  new.email := old.email;
+  new.created_at := old.created_at;
+  if (old.role = 'admin' and old.approved) and not (new.role = 'admin' and new.approved) then
+    if auth.uid() is not null and old.id = auth.uid() then
+      raise exception 'You can''t remove your own staff access.' using errcode = 'check_violation';
+    end if;
+    if not exists (
+      select 1 from public.profiles where role = 'admin' and approved and id <> old.id
+    ) then
+      raise exception 'The portal needs at least one staff member. Add someone else first.' using errcode = 'check_violation';
+    end if;
+  end if;
+  return new;
+end;
+$$;
+
+drop trigger if exists profiles_guard on public.profiles;
+create trigger profiles_guard
+  before update on public.profiles
+  for each row execute function public.profiles_guard();
+
+-- Staff list: emails are stored lowercase; who added them is set by the server.
+create or replace function public.staff_emails_before()
+returns trigger language plpgsql security definer set search_path = public as $$
+begin
+  new.email := lower(trim(new.email));
+  new.added_by := auth.uid();
+  new.created_at := now();
+  return new;
+end;
+$$;
+
+-- Adding an email: if that person already has an account, they become staff now.
+create or replace function public.staff_emails_added()
+returns trigger language plpgsql security definer set search_path = public as $$
+begin
+  update public.profiles set role = 'admin', approved = true where email = new.email;
+  return null;
+end;
+$$;
+
+-- Removing an email: that person goes back to being a regular (approved)
+-- account. The profiles guard above blocks removing yourself or the last staff.
+create or replace function public.staff_emails_removed()
+returns trigger language plpgsql security definer set search_path = public as $$
+begin
+  update public.profiles set role = 'parent' where email = old.email and role = 'admin';
+  return null;
+end;
+$$;
+
+drop trigger if exists staff_emails_before on public.staff_emails;
+create trigger staff_emails_before
+  before insert on public.staff_emails
+  for each row execute function public.staff_emails_before();
+drop trigger if exists staff_emails_added on public.staff_emails;
+create trigger staff_emails_added
+  after insert on public.staff_emails
+  for each row execute function public.staff_emails_added();
+drop trigger if exists staff_emails_removed on public.staff_emails;
+create trigger staff_emails_removed
+  after delete on public.staff_emails
+  for each row execute function public.staff_emails_removed();
 
 -- Parents can't set the classroom or move a child to another account.
 create or replace function public.children_guard()
@@ -271,6 +387,19 @@ alter table public.profiles  enable row level security;
 alter table public.children  enable row level security;
 alter table public.documents enable row level security;
 alter table public.messages  enable row level security;
+alter table public.staff_emails enable row level security;
+
+-- staff list: only staff can see it or change it.
+drop policy if exists "staff: admin read"   on public.staff_emails;
+drop policy if exists "staff: admin add"    on public.staff_emails;
+drop policy if exists "staff: admin remove" on public.staff_emails;
+
+create policy "staff: admin read" on public.staff_emails
+  for select to authenticated using (public.is_admin());
+create policy "staff: admin add" on public.staff_emails
+  for insert to authenticated with check (public.is_admin());
+create policy "staff: admin remove" on public.staff_emails
+  for delete to authenticated using (public.is_admin());
 
 -- profiles: you see yourself; admins see and approve everyone.
 -- Nobody can change their own role or approval.
@@ -376,13 +505,21 @@ create policy "files: admin delete" on storage.objects
 -- Older versions of this setup used one combined check; it's no longer needed.
 drop function if exists public.can_access_path(text);
 
--- =====================================================================
--- Make each staff member an admin (Tina, Grace, ...).
--- They first create an account in the portal with "Request access" and
--- confirm their email. Then replace the email below and run just these lines,
--- once per staff member:
---
---   update public.profiles
---   set role = 'admin', approved = true
---   where email = lower('staff.member@example.com');
--- =====================================================================
+-- ---------- First staff member (the email at the top of this file) -----
+
+do $$
+declare
+  e text := lower(trim(coalesce(current_setting('tla.owner_email', true), '')));
+begin
+  if e = '' or e like 'your-email-here%' or e !~ '^[^@[:space:]]+@[^@[:space:]]+\.[^@[:space:]]+$' then
+    raise notice 'No staff email was set at the top of this file. Put your email there and run the whole file again.';
+  else
+    insert into public.staff_emails (email) values (e) on conflict (email) do nothing;
+    -- If you already signed up before running this, you become staff now.
+    update public.profiles set role = 'admin', approved = true where email = e;
+    raise notice 'Staff email saved: %. Sign up on the portal with this email to get staff access.', e;
+  end if;
+end;
+$$;
+
+-- Done. Add more staff later in the portal: Center dashboard > Staff.

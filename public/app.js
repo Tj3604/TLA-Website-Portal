@@ -8,7 +8,11 @@
   'use strict';
 
   const CFG = window.PORTAL_CONFIG || {};
-  const DEMO = !CFG.SUPABASE_URL || CFG.SUPABASE_URL.indexOf('YOUR-PROJECT') !== -1 || !CFG.SUPABASE_ANON_KEY || CFG.SUPABASE_ANON_KEY.indexOf('YOUR-') === 0;
+  function isPlaceholder(v) { return !v || !String(v).trim() || /YOUR-/i.test(String(v)); }
+  // Demo mode only while BOTH connection settings are still the placeholders.
+  // If only one is filled in, the setup screen explains what's missing.
+  const DEMO = isPlaceholder(CFG.SUPABASE_URL) && isPlaceholder(CFG.SUPABASE_ANON_KEY);
+  const SCHEMA_VERSION = 3;
   const CENTER = CFG.CENTER_NAME || "Tina's Little Angels";
   const MAX_FILE_BYTES = 10 * 1024 * 1024;
   const ACCEPT = '.pdf,.jpg,.jpeg,.png,.heic,.heif,.doc,.docx';
@@ -27,7 +31,8 @@
     route: { name: 'home' },
     adminTab: 'approvals',
     familyTab: 'children',
-    recovering: false
+    recovering: false,
+    noAdmin: false   // live mode: true while no staff account exists yet
   };
 
   // ---------------- small helpers ----------------
@@ -78,6 +83,10 @@
     if (/payload too large|exceeded the maximum/i.test(m)) return 'That file is too big. The limit is 10 MB.';
     if (/messages_event_needs_date/i.test(m)) return 'Events need a date.';
     if (/messages_request_one_family/i.test(m)) return 'Document requests go to one family. Choose a family.';
+    if (/staff_emails_pkey|duplicate key/i.test(m)) return 'That email is already on the staff list.';
+    if (/staff_emails_email_check/i.test(m)) return 'That doesn’t look like an email address. Check it and try again.';
+    if (/PGRST205|PGRST202|schema cache|relation .* does not exist|could not find the (table|function)/i.test(m)) return 'The portal’s database isn’t fully set up yet. See step 3 of the launch guide.';
+    if (/Failed to fetch|NetworkError|Load failed/i.test(m)) return 'Couldn’t reach the portal’s database. Check your internet connection and try again.';
     return m;
   }
 
@@ -251,7 +260,22 @@
         must(await sb.from('messages').delete().eq('id', m.id));
         if (m.attachment_path) await sb.storage.from('documents').remove([m.attachment_path]);
       },
-      openAttachment: async function (m, win) { await openPath(m.attachment_path, win); }
+      openAttachment: async function (m, win) { await openPath(m.attachment_path, win); },
+
+      listStaff: async function () {
+        return must(await sb.from('staff_emails').select('email, created_at, added_by').order('created_at'));
+      },
+      addStaff: async function (email) {
+        must(await sb.from('staff_emails').insert({ email: email.trim().toLowerCase() }));
+      },
+      removeStaff: async function (entry) {
+        if (entry.listed) {
+          const rows = must(await sb.from('staff_emails').delete().eq('email', entry.email).select());
+          if (!rows || !rows.length) throw new Error('permission denied');
+        } else if (entry.profile) {
+          must(await sb.from('profiles').update({ role: 'parent' }).eq('id', entry.profile.id));
+        }
+      }
     };
   }
 
@@ -269,7 +293,7 @@
     }
     const db = {
       profiles: [
-        { id: S, email: 'grace@example.com', full_name: 'Grace', role: 'admin', approved: true, created_at: '2026-09-01T12:00:00Z' },
+        { id: S, email: 'grace.young@example.com', full_name: 'Grace Young', role: 'admin', approved: true, created_at: '2026-09-01T12:00:00Z' },
         { id: S2, email: 'tina@example.com', full_name: 'Tina', role: 'admin', approved: true, created_at: '2026-09-01T12:00:00Z' },
         { id: P1, email: 'jessica.rivera@example.com', full_name: 'Jessica Rivera', role: 'parent', approved: true, created_at: '2026-09-03T12:00:00Z' },
         { id: P2, email: 'ashley.chen@example.com', full_name: 'Ashley Chen', role: 'parent', approved: true, created_at: '2026-09-10T12:00:00Z' },
@@ -330,6 +354,11 @@
           event_date: null, event_time: null, attachment_path: null, attachment_name: null, status: 'open', created_at: daysAgo(1) }
       ]
     };
+    db.staff = [
+      { email: 'grace.young@example.com', created_at: '2026-09-01T12:00:00Z', added_by: null },
+      { email: 'tina@example.com', created_at: '2026-09-01T12:30:00Z', added_by: S },
+      { email: 'rosa.martinez@example.com', created_at: daysAgo(3), added_by: S }
+    ];
     let me = P1;
     const listeners = [];
     function clone(x) { return JSON.parse(JSON.stringify(x)); }
@@ -448,11 +477,103 @@
       openAttachment: async function (m, win) {
         if (win) win.close();
         toast('Demo mode: “' + (m.attachment_name || 'the attachment') + '” would open here in a new tab.');
+      },
+      listStaff: async function () { await wait(); needAdmin(); return clone(db.staff); },
+      addStaff: async function (email) {
+        await wait(); needAdmin();
+        const e = String(email || '').trim().toLowerCase();
+        if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(e)) throw new Error('staff_emails_email_check');
+        if (db.staff.some(function (x) { return x.email === e; })) throw new Error('duplicate key value violates unique constraint "staff_emails_pkey"');
+        db.staff.push({ email: e, created_at: new Date().toISOString(), added_by: me });
+        db.profiles.forEach(function (p) { if (p.email === e) { p.role = 'admin'; p.approved = true; } });
+      },
+      removeStaff: async function (entry) {
+        await wait(); needAdmin();
+        const p = db.profiles.find(function (x) { return x.email === entry.email; });
+        if (p && p.id === me) throw new Error('You can’t remove your own staff access.');
+        if (p && p.role === 'admin' && p.approved && !db.profiles.some(function (x) { return x.id !== p.id && x.role === 'admin' && x.approved; })) {
+          throw new Error('The portal needs at least one staff member. Add someone else first.');
+        }
+        db.staff = db.staff.filter(function (x) { return x.email !== entry.email; });
+        if (p && p.role === 'admin') p.role = 'parent';
       }
     };
   }
 
-  const api = DEMO ? makeDemoApi() : makeSupabaseApi();
+  // ---------------- setup checks (live mode only) ----------------
+
+  // Problems the setup screen can explain. "step" points into the launch guide (SETUP.md).
+  const SETUP_PROBLEMS = {
+    config: { title: 'The connection settings aren’t filled in correctly',
+      fix: ['Open public/config.js.',
+        'Paste the Project URL (it looks like https://abcdefgh.supabase.co) next to SUPABASE_URL, and the publishable key (or the anon public key) next to SUPABASE_ANON_KEY. Both come from Supabase: Project Settings → API Keys.',
+        'Save the file and deploy again (commit it on GitHub, or re-upload the public folder).'],
+      step: 5 },
+    unreachable: { title: 'The portal can’t reach its database',
+      fix: ['Check the Project URL in public/config.js for typos.',
+        'Open your project at supabase.com. If it says the project is paused, click Restore. Free projects pause after a week without use; the Pro plan doesn’t.',
+        'If both look right, check your internet connection and click Check again.'],
+      step: 2 },
+    badkey: { title: 'The database didn’t accept the portal’s key',
+      fix: ['In Supabase, open Project Settings → API Keys and copy the publishable key (or the anon public key). Never use the secret or service_role key.',
+        'Paste it next to SUPABASE_ANON_KEY in public/config.js, save, and deploy again.'],
+      step: 5 },
+    nodb: { title: 'The database hasn’t been set up yet',
+      fix: ['In Supabase, open SQL Editor → New query.',
+        'Put your email on the line at the top of supabase/schema.sql, paste the whole file in, and click Run.',
+        'Come back here and click Check again.'],
+      step: 3 },
+    outdated: { title: 'The database setup is out of date',
+      fix: ['Run the newest supabase/schema.sql again in Supabase’s SQL Editor (keep your email on the line at the top). It’s safe to run again and keeps all your data.'],
+      step: 3 },
+    noadmin: { title: 'No staff account exists yet',
+      fix: ['In supabase/schema.sql, put the staff email on the line at the top (replace YOUR-EMAIL-HERE@example.com) and run the whole file again in Supabase’s SQL Editor.',
+        'Then sign up on the portal with that exact email, or if you already did, click Check again. That account becomes staff automatically.'],
+      step: 7 },
+    unknown: { title: 'Something went wrong while checking the setup',
+      fix: ['Click Check again in a minute.', 'If it keeps happening, check that the Supabase project is running and that public/config.js has the right Project URL and key.'],
+      step: 5 }
+  };
+
+  function checkConfig() {
+    const url = String(CFG.SUPABASE_URL || '').trim();
+    const key = String(CFG.SUPABASE_ANON_KEY || '').trim();
+    if (isPlaceholder(url) || !/^https:\/\/[a-z0-9-]+\.supabase\.co\/?$/i.test(url)) return { kind: 'config', detail: 'SUPABASE_URL must look like https://abcdefgh.supabase.co' };
+    if (isPlaceholder(key) || key.length < 20) return { kind: 'config', detail: 'SUPABASE_ANON_KEY is missing' };
+    if (/^sb_secret_/.test(key)) return { kind: 'badkey', detail: 'A secret key was pasted; use the publishable key' };
+    return null;
+  }
+
+  // Ask the database whether it's set up (no login needed; reveals only yes/no).
+  async function checkSetup() {
+    const base = String(CFG.SUPABASE_URL).trim().replace(/\/$/, '');
+    const key = String(CFG.SUPABASE_ANON_KEY).trim();
+    const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const timer = ctrl ? setTimeout(function () { ctrl.abort(); }, 12000) : null;
+    let res;
+    try {
+      res = await fetch(base + '/rest/v1/rpc/setup_status', {
+        method: 'POST',
+        headers: { apikey: key, Authorization: 'Bearer ' + key, 'Content-Type': 'application/json', Accept: 'application/json' },
+        body: '{}', signal: ctrl ? ctrl.signal : undefined, cache: 'no-store'
+      });
+    } catch (e) {
+      return { kind: 'unreachable', detail: 'No response from ' + base.replace(/^https:\/\//, '') };
+    } finally { if (timer) clearTimeout(timer); }
+    let body = null;
+    try { body = await res.json(); } catch (_) { body = null; }
+    const msg = body && (body.message || body.msg || body.error || '') || '';
+    const code = body && body.code ? String(body.code) : '';
+    if (res.status === 401 || res.status === 403 || /invalid api key|no api key|jwt|unregistered api key/i.test(msg)) return { kind: 'badkey', detail: 'HTTP ' + res.status };
+    if (/^PGRST20[25]$|^42P01$|^42883$/.test(code) || /could not find the function|schema cache|does not exist/i.test(msg)) return { kind: 'nodb', detail: code || ('HTTP ' + res.status) };
+    if (!res.ok || !body || typeof body !== 'object') return { kind: 'unknown', detail: 'HTTP ' + res.status + (code ? ' ' + code : '') };
+    if (!(Number(body.schema_version) >= SCHEMA_VERSION)) return { kind: 'outdated', detail: 'schema_version ' + (body.schema_version || 'missing') };
+    state.noAdmin = body.has_admin === false;
+    return null;
+  }
+
+  const CONFIG_PROBLEM = DEMO ? null : checkConfig();
+  const api = DEMO ? makeDemoApi() : (CONFIG_PROBLEM ? null : makeSupabaseApi());
 
   // ---------------- chrome: header, footer, demo bar ----------------
 
@@ -555,6 +676,31 @@
   }
   function authLayout(panel) { return h('div', { class: 'auth-layout' }, authIntro(), h('div', { class: 'auth-card' }, panel)); }
 
+  function setupNotice() {
+    if (!state.noAdmin) return null;
+    return h('div', { class: 'setup-notice', role: 'note' },
+      h('p', { class: 'setup-notice-title', text: 'This portal is still being set up' }),
+      h('p', { text: 'Staff: sign up with the email that’s on the line at the top of schema.sql to get staff access. Families: please check back soon.' }));
+  }
+
+  // Full-page "not finished being set up" card (live mode only).
+  function renderSetupProblem(problem) {
+    const p = SETUP_PROBLEMS[problem.kind] || SETUP_PROBLEMS.unknown;
+    const actions = h('div', { class: 'btn-row' },
+      h('button', { class: 'btn btn-primary', type: 'button', onclick: function () { location.reload(); } }, 'Check again'),
+      state.profile && api ? h('button', { class: 'btn btn-quiet', type: 'button', onclick: async function () { await api.signOut(); location.reload(); } }, 'Sign out') : null);
+    clear($user);
+    mount(h('div', { class: 'setup-shell' }, h('section', { class: 'panel setup-card', 'aria-labelledby': 'setup-h' },
+      h('p', { class: 'setup-kicker', text: 'Setup check' }),
+      h('h1', { id: 'setup-h', text: 'The portal isn’t finished being set up' }),
+      h('p', { class: 'setup-problem', text: p.title + '.' }),
+      h('h2', { text: 'How to fix it' }),
+      h('ol', { class: 'setup-steps' }, p.fix.map(function (t) { return h('li', { text: t }); })),
+      h('p', { class: 'muted small', text: 'In the launch guide (SETUP.md), this is step ' + p.step + '. Families: the center is still setting this up. Please check back soon.' }),
+      actions,
+      problem.detail ? h('p', { class: 'setup-detail', text: 'Technical detail: ' + problem.detail }) : null)));
+  }
+
   function renderAuth(mode, message) {
     state.profile = null;
     renderHeader();
@@ -574,6 +720,7 @@
       } }, field('Email', email), field('Password', pw), err, submit);
       mount(authLayout(h('div', { class: 'panel' },
         h('h2', { text: 'Log in' }),
+        setupNotice(),
         message ? h('p', { class: 'notice', role: 'status', text: message }) : null,
         form,
         h('div', { class: 'auth-switch' },
@@ -592,13 +739,14 @@
           try {
             const r = await api.signUp(name.value.trim(), email.value.trim(), pw.value);
             renderAuth('login', r.needsConfirm
-              ? 'Almost done! Check your email and click the confirmation link. Then ' + CENTER + ' will approve your account.'
-              : 'Thanks! ' + CENTER + ' will approve your account soon.');
+              ? 'Almost done! Check your email and click the confirmation link to finish signing up.'
+              : 'Thanks! You’re signed up.');
           } catch (ex) { err.show(ex); }
         });
       } }, field('Your full name', name), field('Email', email), field('Create a password', pw, 'At least 10 characters.'), err, submit);
       mount(authLayout(h('div', { class: 'panel' },
         h('h2', { text: 'Request access' }),
+        setupNotice(),
         h('p', { class: 'muted small', text: 'For families enrolled at ' + CENTER + '. The center approves each account before it can see anything.' }),
         form,
         h('div', { class: 'auth-switch' }, h('p', null, 'Already have an account? ',
@@ -653,6 +801,7 @@
     renderDemoBar();
     renderHeader();
     if (!state.profile) return;
+    if (state.noAdmin && !isAdmin()) return renderSetupProblem({ kind: 'noadmin', detail: 'No approved staff account yet' });
     if (!state.profile.approved) return renderPending();
     const r = state.route;
     if (r.name === 'child') return renderChild(r.id, r.request || null);
@@ -1175,6 +1324,8 @@
           messageList(msgs, { onChange: refresh })));
     } else if (state.adminTab === 'children') {
       body = childrenPanel(kids);
+    } else if (state.adminTab === 'staff') {
+      body = staffPanel(profiles);
     } else {
       body = familiesPanel(families, kids, msgs, refresh);
     }
@@ -1183,7 +1334,8 @@
       ['approvals', 'Approvals', pending.length, 'waiting'],
       ['messages', 'Messages', openReq.length, 'open requests'],
       ['children', 'Children', 0],
-      ['families', 'Families', 0]
+      ['families', 'Families', 0],
+      ['staff', 'Staff', 0]
     ];
     mount(h('div', null,
       h('div', { class: 'page-head' }, h('div', null, h('h1', { text: 'Center dashboard' }),
@@ -1192,6 +1344,85 @@
         stat(pending.length, 'Waiting for approval'), stat(families.length, 'Families'), stat(kids.length, 'Children'), stat(openReq.length, 'Open document requests')),
       tabBar(tabs, state.adminTab, function (t) { state.adminTab = t; renderAdminHome(); }),
       body));
+  }
+
+  // ---------------- staff: the staff list ----------------
+
+  function staffPanel(profiles) {
+    const list = h('ul', { class: 'rows', 'aria-live': 'polite' }, h('li', null, h('span', { class: 'muted', text: 'Loading staff…' })));
+    const email = h('input', { type: 'email', autocomplete: 'off', required: true, maxlength: 254, placeholder: 'name@example.com' });
+    const submit = h('button', { class: 'btn btn-primary', type: 'submit' }, 'Add staff member');
+    const err = errorBox();
+    let byEmail = {};
+
+    function entries(rows) {
+      const seen = {};
+      const out = rows.map(function (r) {
+        seen[r.email] = true;
+        return { email: r.email, created_at: r.created_at, added_by: r.added_by, listed: true, profile: byEmail[r.email] || null };
+      });
+      // Staff made some other way (for example with the SQL fallback) still show up here.
+      profiles.forEach(function (p) {
+        if (p.role === 'admin' && p.approved && !seen[p.email]) out.push({ email: p.email, created_at: p.created_at, listed: false, profile: p });
+      });
+      return out.sort(function (a, b) { return String(a.created_at).localeCompare(String(b.created_at)); });
+    }
+    function draw(rows) {
+      clear(list);
+      const all = entries(rows);
+      if (!all.length) { list.append(h('li', null, h('span', { class: 'empty', text: 'No staff yet.' }))); return; }
+      all.forEach(function (st) {
+        const active = st.profile && st.profile.role === 'admin' && st.profile.approved;
+        const isMe = st.profile && state.profile && st.profile.id === state.profile.id;
+        const actions = h('div', { class: 'btn-row row-actions' },
+          isMe ? h('span', { class: 'chip chip-navy', text: 'You' }) : null,
+          active ? h('span', { class: 'chip chip-green', text: 'Active' }) : h('span', { class: 'chip chip-orange', text: 'Invited' }));
+        if (!isMe) {
+          actions.append(h('button', { class: 'btn btn-danger', type: 'button', 'aria-label': 'Remove ' + st.email + ' from staff', onclick: function () {
+            const q = active ? 'Remove staff access for ' + ((st.profile && st.profile.full_name) || st.email) + '?' : 'Cancel the invitation for ' + st.email + '?';
+            confirmInline(actions, q, 'Remove', async function () {
+              try { await api.removeStaff(st); toast(active ? 'Staff access removed.' : 'Invitation removed.'); load(); }
+              catch (ex) { toast(friendlyError(ex)); }
+            });
+          } }, 'Remove'));
+        }
+        const name = st.profile && st.profile.full_name;
+        list.append(h('li', null,
+          h('div', { class: 'row-main' },
+            h('span', { class: 'row-title', text: name || st.email }),
+            h('span', { class: 'muted small', text: [name ? st.email : null,
+              active ? null : 'Hasn’t signed up yet',
+              st.listed ? (st.added_by ? 'Added ' + formatDate(st.created_at) : 'Added during setup') : null].filter(Boolean).join(' · ') })),
+          actions));
+      });
+    }
+    async function load() {
+      try {
+        const r = await Promise.all([api.listStaff(), api.listProfiles()]);
+        profiles = r[1];
+        byEmail = {};
+        profiles.forEach(function (p) { byEmail[(p.email || '').toLowerCase()] = p; });
+        draw(r[0]);
+      } catch (ex) {
+        clear(list);
+        list.append(h('li', null, h('span', { class: 'error', role: 'alert', text: friendlyError(ex) })));
+      }
+    }
+    const form = h('form', { class: 'staff-add', onsubmit: async function (e) {
+      e.preventDefault(); err.hide();
+      const v = email.value.trim();
+      if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(v)) { err.show('That doesn’t look like an email address. Check it and try again.'); return; }
+      await busy(submit, 'Adding…', async function () {
+        try { await api.addStaff(v); email.value = ''; toast(v.toLowerCase() + ' was added to staff.'); load(); }
+        catch (ex) { err.show(ex); }
+      });
+    } }, h('div', { class: 'staff-add-row' }, field('Staff member’s email', email), submit), err);
+    load();
+    return h('section', { class: 'panel', 'aria-labelledby': 'staff-h' },
+      h('h2', { id: 'staff-h', text: 'Staff' }),
+      h('p', { class: 'muted small', text: 'Staff can approve families, post messages and documents, and see every family’s records. To add someone, enter their email here. They then sign up on the portal with that same email and get staff access right away.' }),
+      form,
+      list);
   }
 
   function childrenPanel(kids) {
@@ -1345,11 +1576,18 @@
   })();
 
   renderFooter();
+  if (!DEMO && CONFIG_PROBLEM) { renderSetupProblem(CONFIG_PROBLEM); return; }
   if (!DEMO && !(window.supabase && window.supabase.createClient)) {
     mount(h('p', { class: 'error', role: 'alert', text: 'The portal couldn’t load. Please refresh the page.' }));
     return;
   }
 
+  (DEMO ? Promise.resolve(null) : checkSetup()).then(function (problem) {
+    if (problem) { renderSetupProblem(problem); return; }
+    startAuth();
+  });
+
+  function startAuth() {
   api.onAuth(async function (event, session) {
     if (event === 'PASSWORD_RECOVERY') { state.recovering = true; state.uid = session && session.user && session.user.id; return renderNewPassword(); }
     if (state.recovering) return;
@@ -1358,4 +1596,5 @@
     if (event === 'SIGNED_IN' && state.profile && state.profile.id === session.user.id && !DEMO) return;
     await loadProfileAndRoute(session.user.id);
   });
+  }
 })();
